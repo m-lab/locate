@@ -125,12 +125,13 @@ func (h *heartbeatStatusTracker) Instances() map[string]v2.HeartbeatMessage {
 	return c
 }
 
-// Ready reports whether the import to Memorystore has complete successfully
-// within 2x the export period.
+// Ready reports whether the import from Memorystore has completed successfully
+// at least once. Later import failures do not change the result, since the
+// last imported data is kept and can still be served.
 func (h *heartbeatStatusTracker) Ready() bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return time.Since(h.lastUpdate) <= 2*static.MemorystoreExportPeriod
+	return !h.lastUpdate.IsZero()
 }
 
 // StopImport stops importing instance data from the Memorystore.

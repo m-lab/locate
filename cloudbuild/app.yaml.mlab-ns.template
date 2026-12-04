@@ -27,7 +27,8 @@ liveness_check:
 
 readiness_check:
   path: "/v2/ready"
-  # Note: the check frequency here should be at most half the threshold set in heartbeat.go:Ready().
+  # Note: heartbeat.go:Ready() reports ready after the first successful Memorystore import and
+  # does not depend on later imports, so the check interval is not tied to the import period.
   check_interval_sec: 10
   app_start_timeout_sec: 600
 
