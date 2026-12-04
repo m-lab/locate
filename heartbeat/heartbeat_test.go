@@ -2,6 +2,7 @@ package heartbeat
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -9,10 +10,12 @@ import (
 	"github.com/m-lab/locate/static"
 
 	"github.com/go-test/deep"
+	"github.com/gomodule/redigo/redis"
 	"github.com/m-lab/go/testingx"
 	v2 "github.com/m-lab/locate/api/v2"
 	"github.com/m-lab/locate/connection/testdata"
 	"github.com/m-lab/locate/heartbeat/heartbeattest"
+	"github.com/m-lab/locate/memorystore"
 	"github.com/m-lab/locate/metrics"
 	prometheus "github.com/prometheus/client_model/go"
 )
@@ -227,6 +230,139 @@ func TestImportMemorystore(t *testing.T) {
 
 	if !h.Ready() {
 		t.Errorf("importMemorystore() not Ready; got %s, want under: %s", time.Since(h.lastUpdate), 2*static.MemorystoreExportPeriod)
+	}
+}
+
+// fakeImportClient is a MemorystoreClient whose GetAll result can be replaced
+// between imports.
+type fakeImportClient struct {
+	values map[string]v2.HeartbeatMessage
+}
+
+func (c *fakeImportClient) Put(key string, field string, value redis.Scanner, opts *memorystore.PutOptions) error {
+	return nil
+}
+
+func (c *fakeImportClient) GetAll() (map[string]v2.HeartbeatMessage, error) {
+	return c.values, nil
+}
+
+// fakeRegistry returns a registry with n distinct instances.
+func fakeRegistry(n int) map[string]v2.HeartbeatMessage {
+	r := make(map[string]v2.HeartbeatMessage, n)
+	for i := 0; i < n; i++ {
+		hostname := fmt.Sprintf("ndt-mlab%d-lga00.mlab-sandbox.measurement-lab.org", i)
+		r[hostname] = v2.HeartbeatMessage{Registration: &v2.Registration{Hostname: hostname}}
+	}
+	return r
+}
+
+func importStatusCount(status string) float64 {
+	metric := &prometheus.Metric{}
+	metrics.ImportMemorystoreTotal.WithLabelValues(status).Write(metric)
+	return metric.GetCounter().GetValue()
+}
+
+func TestImportMemorystore_ShrinkGuard(t *testing.T) {
+	// Each step imports a registry of the given size. A step's want is the
+	// number of instances served after the import.
+	type step struct {
+		size int
+		want int
+	}
+	tests := []struct {
+		name        string
+		steps       []step
+		wantSkipped float64
+	}{
+		{
+			name:  "normal-import-swaps",
+			steps: []step{{10, 10}, {12, 12}, {10, 10}},
+		},
+		{
+			name:  "empty-start-accepts-anything",
+			steps: []step{{0, 0}, {0, 0}, {100, 100}},
+		},
+		{
+			name:  "small-shrink-applied",
+			steps: []step{{10, 10}, {8, 8}, {5, 5}},
+		},
+		{
+			name:        "drastic-shrink-skipped",
+			steps:       []step{{10, 10}, {4, 10}, {0, 10}},
+			wantSkipped: 2,
+		},
+		{
+			name:        "recovery-swaps",
+			steps:       []step{{10, 10}, {0, 10}, {9, 9}},
+			wantSkipped: 1,
+		},
+		{
+			name:        "bound-reached-accepts-shrunk",
+			steps:       []step{{10, 10}, {4, 10}, {4, 10}, {4, 10}, {4, 4}},
+			wantSkipped: 3,
+		},
+		{
+			name:        "bound-reached-accepts-empty",
+			steps:       []step{{10, 10}, {0, 10}, {0, 10}, {0, 10}, {0, 0}},
+			wantSkipped: 3,
+		},
+		{
+			name: "normal-import-resets-counter",
+			steps: []step{{10, 10}, {0, 10}, {0, 10}, {10, 10},
+				{0, 10}, {0, 10}, {0, 10}, {0, 0}},
+			wantSkipped: 5,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fic := &fakeImportClient{}
+			h := NewHeartbeatStatusTracker(fic)
+			h.StopImport()
+
+			skipped := importStatusCount("skipped-shrink")
+			for i, s := range tt.steps {
+				fic.values = fakeRegistry(s.size)
+				h.lastUpdate = time.Time{}
+				h.importMemorystore()
+
+				if got := len(h.Instances()); got != s.want {
+					t.Errorf("importMemorystore() step %d (size %d) got: %d instances, want: %d", i, s.size, got, s.want)
+				}
+				if !h.Ready() {
+					t.Errorf("importMemorystore() step %d (size %d) not Ready", i, s.size)
+				}
+			}
+
+			if got := importStatusCount("skipped-shrink") - skipped; got != tt.wantSkipped {
+				t.Errorf("importMemorystore() skipped imports got: %f, want: %f", got, tt.wantSkipped)
+			}
+		})
+	}
+}
+
+func TestImportMemorystore_ShrinkGuardLocalUpdates(t *testing.T) {
+	fic := &fakeImportClient{values: fakeRegistry(10)}
+	h := NewHeartbeatStatusTracker(fic)
+	h.StopImport()
+	h.importMemorystore()
+
+	// A skipped import keeps the local registry, which still takes updates.
+	fic.values = map[string]v2.HeartbeatMessage{}
+	h.importMemorystore()
+	h.RegisterInstance(*testdata.FakeRegistration.Registration)
+	err := h.UpdateHealth(testdata.FakeHostname, *testdata.FakeHealth.Health)
+	if err != nil {
+		t.Fatalf("UpdateHealth() err: %v, want: nil", err)
+	}
+
+	instances := h.Instances()
+	if len(instances) != 11 {
+		t.Errorf("Instances() got: %d instances, want: 11", len(instances))
+	}
+	if instances[testdata.FakeHostname].Health == nil {
+		t.Errorf("Instances() got: nil Health, want: %+v", testdata.FakeHealth.Health)
 	}
 }
 

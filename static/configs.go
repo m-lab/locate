@@ -25,6 +25,8 @@ const (
 	HealthEndpointTimeout      = 5 * time.Second
 	HeartbeatPeriod            = 10 * time.Second
 	MemorystoreExportPeriod    = 10 * time.Second
+	RegistryShrinkRatio        = 0.5
+	RegistryShrinkMaxSkips     = 3
 	PrometheusCheckPeriod      = time.Minute
 	RedisKeyExpirySecs         = 30
 	RegistrationLoadMin        = 3 * time.Hour
