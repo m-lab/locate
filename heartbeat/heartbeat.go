@@ -125,12 +125,15 @@ func (h *heartbeatStatusTracker) Instances() map[string]v2.HeartbeatMessage {
 	return c
 }
 
-// Ready reports whether the import to Memorystore has complete successfully
-// within 2x the export period.
+// Ready reports whether the import from Memorystore has completed successfully
+// within static.MemorystoreMaxStaleness. The limit is much longer than the
+// export period so that a short Memorystore outage, which affects all Locate
+// instances at once, does not take them all out of rotation while they can
+// still serve the last imported data.
 func (h *heartbeatStatusTracker) Ready() bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return time.Since(h.lastUpdate) <= 2*static.MemorystoreExportPeriod
+	return time.Since(h.lastUpdate) <= static.MemorystoreMaxStaleness
 }
 
 // StopImport stops importing instance data from the Memorystore.
