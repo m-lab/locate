@@ -6,15 +6,21 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
+	v2 "github.com/m-lab/locate/api/v2"
 	"github.com/m-lab/locate/auth/jwtverifier"
 	"github.com/m-lab/locate/clientgeo"
 	"github.com/m-lab/locate/connection/testdata"
 	"github.com/m-lab/locate/heartbeat"
 	"github.com/m-lab/locate/heartbeat/heartbeattest"
+	"github.com/m-lab/locate/metrics"
 	prom "github.com/prometheus/client_golang/api/prometheus/v1"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/model"
 )
 
 func TestClient_HeartbeatHandlers(t *testing.T) {
@@ -73,38 +79,113 @@ func TestClient_HeartbeatHandlers(t *testing.T) {
 
 func TestClient_handleHeartbeats(t *testing.T) {
 	wantErr := errors.New("connection error")
+	trackerErr := errors.New("tracker error")
+	otherOrg := "foo"
+	reg, health := testdata.FakeRegistration, testdata.FakeHealth
 	tests := []struct {
 		name    string
-		ws      conn
-		tracker heartbeat.StatusTracker
+		msgs    []any
+		org     *string
+		tracker *fakeTracker
+		// wantClose is true if the handler must close the connection before
+		// reading all the messages.
+		wantClose           bool
+		wantCalls           []string
+		wantRegistrationErr float64
+		wantHealthErr       float64
 	}{
 		{
-			name: "read-err",
-			ws: &fakeConn{
-				err: wantErr,
-			},
+			name:    "read-err",
+			tracker: &fakeTracker{},
 		},
 		{
-			name: "registration-err",
-			ws: &fakeConn{
-				msg: testdata.FakeRegistration,
-			},
-			tracker: &heartbeattest.FakeStatusTracker{Err: wantErr},
+			name:      "success",
+			msgs:      []any{reg, health, health},
+			tracker:   &fakeTracker{},
+			wantCalls: []string{"register", "prometheus", "health", "health"},
 		},
 		{
-			name: "health-err",
-			ws: &fakeConn{
-				msg: testdata.FakeHealth,
+			name:      "health-before-registration-closes",
+			msgs:      []any{health, reg},
+			tracker:   &fakeTracker{},
+			wantClose: true,
+		},
+		{
+			name:      "organization-validation-err-closes",
+			msgs:      []any{reg, health},
+			org:       &otherOrg,
+			tracker:   &fakeTracker{},
+			wantClose: true,
+		},
+		{
+			name:                "registration-err-is-retried",
+			msgs:                []any{reg, health, health},
+			tracker:             &fakeTracker{registerErrs: []error{trackerErr}},
+			wantCalls:           []string{"register", "register", "prometheus", "health", "health"},
+			wantRegistrationErr: 1,
+		},
+		{
+			name:                "registration-err-is-retried-until-success",
+			msgs:                []any{reg, health, health},
+			tracker:             &fakeTracker{registerErrs: []error{trackerErr, trackerErr}},
+			wantCalls:           []string{"register", "register", "register", "prometheus", "health"},
+			wantRegistrationErr: 2,
+		},
+		{
+			name:          "health-err-registers-again-and-retries",
+			msgs:          []any{reg, health, health},
+			tracker:       &fakeTracker{healthErrs: []error{trackerErr}},
+			wantCalls:     []string{"register", "prometheus", "health", "register", "health", "health"},
+			wantHealthErr: 1,
+		},
+		{
+			name:          "health-retry-err-keeps-connection-open",
+			msgs:          []any{reg, health, health},
+			tracker:       &fakeTracker{healthErrs: []error{trackerErr, trackerErr}},
+			wantCalls:     []string{"register", "prometheus", "health", "register", "health", "health"},
+			wantHealthErr: 2,
+		},
+		{
+			name: "registration-retry-err-keeps-connection-open",
+			msgs: []any{reg, health, health},
+			tracker: &fakeTracker{
+				registerErrs: []error{nil, trackerErr},
+				healthErrs:   []error{trackerErr},
 			},
-			tracker: &heartbeattest.FakeStatusTracker{Err: wantErr},
+			wantCalls:           []string{"register", "prometheus", "health", "register", "register", "health"},
+			wantRegistrationErr: 1,
+			wantHealthErr:       1,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := fakeClient(tt.tracker)
-			err := c.handleHeartbeats(tt.ws, nil)
-			if !errors.Is(err, wantErr) {
-				t.Errorf("Client.handleHeartbeats() error = %v, wantErr %v", err, wantErr)
+			c.PrometheusClient = &fakePromClient{queryResult: model.Vector{}}
+			experiment := testdata.FakeRegistration.Registration.Experiment
+			conns := metricValue(metrics.CurrentHeartbeatConnections.WithLabelValues(experiment))
+			registrationErrs := metricValue(metrics.HeartbeatUpdateErrorsTotal.WithLabelValues("registration"))
+			healthErrs := metricValue(metrics.HeartbeatUpdateErrorsTotal.WithLabelValues("health"))
+
+			ws := &fakeConn{msgs: tt.msgs, err: wantErr}
+			err := c.handleHeartbeats(ws, tt.org)
+			if err == nil || errors.Is(err, wantErr) == tt.wantClose {
+				t.Errorf("Client.handleHeartbeats() error = %v, wantClose %v", err, tt.wantClose)
+			}
+			if !reflect.DeepEqual(tt.tracker.calls, tt.wantCalls) {
+				t.Errorf("Client.handleHeartbeats() tracker calls = %v, want %v", tt.tracker.calls, tt.wantCalls)
+			}
+
+			got := metricValue(metrics.CurrentHeartbeatConnections.WithLabelValues(experiment))
+			if got != conns {
+				t.Errorf("Client.handleHeartbeats() connections gauge = %v, want %v", got, conns)
+			}
+			got = metricValue(metrics.HeartbeatUpdateErrorsTotal.WithLabelValues("registration")) - registrationErrs
+			if got != tt.wantRegistrationErr {
+				t.Errorf("Client.handleHeartbeats() registration errors = %v, want %v", got, tt.wantRegistrationErr)
+			}
+			got = metricValue(metrics.HeartbeatUpdateErrorsTotal.WithLabelValues("health")) - healthErrs
+			if got != tt.wantHealthErr {
+				t.Errorf("Client.handleHeartbeats() health errors = %v, want %v", got, tt.wantHealthErr)
 			}
 		})
 	}
@@ -243,13 +324,61 @@ func fakeClient(t heartbeat.StatusTracker) *Client {
 		clientgeo.NewAppEngineLocator(), prom.NewAPI(nil), nil, nil, nil, nil, verifier)
 }
 
+// fakeTracker records the calls made to it and returns the configured errors,
+// in order, followed by nil.
+type fakeTracker struct {
+	heartbeattest.FakeStatusTracker
+	registerErrs []error
+	healthErrs   []error
+	calls        []string
+}
+
+func (t *fakeTracker) RegisterInstance(rm v2.Registration) error {
+	t.calls = append(t.calls, "register")
+	return nextErr(&t.registerErrs)
+}
+
+func (t *fakeTracker) UpdateHealth(hostname string, hm v2.Health) error {
+	t.calls = append(t.calls, "health")
+	return nextErr(&t.healthErrs)
+}
+
+func (t *fakeTracker) UpdatePrometheus(hostnames, machines map[string]bool) error {
+	t.calls = append(t.calls, "prometheus")
+	return nil
+}
+
+// metricValue returns the current value of a gauge or counter.
+func metricValue(m prometheus.Metric) float64 {
+	metric := &dto.Metric{}
+	m.Write(metric)
+	return metric.GetGauge().GetValue() + metric.GetCounter().GetValue()
+}
+
+func nextErr(errs *[]error) error {
+	if len(*errs) == 0 {
+		return nil
+	}
+	err := (*errs)[0]
+	*errs = (*errs)[1:]
+	return err
+}
+
 type fakeConn struct {
-	msg any
-	err error
+	msg  any
+	msgs []any
+	err  error
 }
 
 // ReadMessage returns 0, the JSON encoding of a fake message, and an error.
+// If msgs is not empty, its messages are returned first, one per call and
+// with a nil error.
 func (c *fakeConn) ReadMessage() (int, []byte, error) {
+	if len(c.msgs) > 0 {
+		jsonMsg, _ := json.Marshal(c.msgs[0])
+		c.msgs = c.msgs[1:]
+		return 0, jsonMsg, nil
+	}
 	jsonMsg, _ := json.Marshal(c.msg)
 	return 0, jsonMsg, c.err
 }

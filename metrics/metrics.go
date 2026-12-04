@@ -54,6 +54,19 @@ var (
 		[]string{"experiment"},
 	)
 
+	// HeartbeatUpdateErrorsTotal counts the number of Registration and Health
+	// updates from Heartbeat connections that the Locate Service failed to save.
+	//
+	// Example usage:
+	// metrics.HeartbeatUpdateErrorsTotal.WithLabelValues("health").Inc()
+	HeartbeatUpdateErrorsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "locate_heartbeat_update_errors_total",
+			Help: "Number of Heartbeat updates the Locate Service failed to save.",
+		},
+		[]string{"type"},
+	)
+
 	// LocateHealthStatus exposes the health status collected by the Locate Service.
 	LocateHealthStatus = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
