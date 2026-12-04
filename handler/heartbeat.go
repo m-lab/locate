@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -80,6 +81,29 @@ func (c *Client) handleHeartbeats(ws conn, org *string) error {
 
 	var hostname string
 	var experiment string
+	// registration is the last Registration received on this connection. It is
+	// kept to register the instance again when a write to the tracker fails.
+	var registration *v2.Registration
+	// registered reports whether the last attempt to register succeeded.
+	var registered bool
+	// refreshPrometheus is true until the Prometheus signals have been updated
+	// for the last Registration received.
+	var refreshPrometheus bool
+	register := func() error {
+		registered = false
+		if err := c.RegisterInstance(*registration); err != nil {
+			metrics.HeartbeatUpdateErrorsTotal.WithLabelValues("registration").Inc()
+			return err
+		}
+		registered = true
+
+		if refreshPrometheus {
+			// Update Prometheus signals every time a Registration message is received.
+			c.UpdatePrometheusForMachine(context.Background(), registration.Hostname)
+			refreshPrometheus = false
+		}
+		return nil
+	}
 	for {
 		_, message, err := ws.ReadMessage()
 		if err != nil {
@@ -106,20 +130,24 @@ func (c *Client) handleHeartbeats(ws conn, org *string) error {
 					}
 				}
 
-				if err := c.RegisterInstance(*hbm.Registration); err != nil {
-					closeConnection(experiment, err)
-					return err
-				}
-
 				if hostname == "" {
 					hostname = hbm.Registration.Hostname
 					experiment = hbm.Registration.Experiment
 					metrics.CurrentHeartbeatConnections.WithLabelValues(experiment).Inc()
 				}
 
-				// Update Prometheus signals every time a Registration message is received.
-				c.UpdatePrometheusForMachine(context.Background(), hbm.Registration.Hostname)
+				// Keep the connection open if the registration fails. It is
+				// retried when the next message is received.
+				registration = hbm.Registration
+				refreshPrometheus = true
+				register()
 			case hbm.Health != nil:
+				if hostname == "" {
+					err := errors.New("health message received before registration")
+					closeConnection(experiment, err)
+					return err
+				}
+
 				// Validate organization for health updates if JWT authentication is used
 				if org != nil && hostname != "" {
 					if err := c.validateOrganization(*org, hostname); err != nil {
@@ -129,9 +157,14 @@ func (c *Client) handleHeartbeats(ws conn, org *string) error {
 					}
 				}
 
-				if err := c.UpdateHealth(hostname, *hbm.Health); err != nil {
-					closeConnection(experiment, err)
-					return err
+				// Keep the connection open if the update fails. The usual cause
+				// is that the instance is no longer registered (e.g. its
+				// Memorystore key expired), so register it again and retry once.
+				// If that fails too, try again on the next Health message.
+				if !registered || c.updateHealth(hostname, *hbm.Health) != nil {
+					if register() == nil {
+						c.updateHealth(hostname, *hbm.Health)
+					}
 				}
 			}
 		}
@@ -142,6 +175,15 @@ func (c *Client) handleHeartbeats(ws conn, org *string) error {
 func setReadDeadline(ws conn) {
 	deadline := time.Now().Add(readDeadline)
 	ws.SetReadDeadline(deadline)
+}
+
+// updateHealth calls UpdateHealth and counts the error, if any.
+func (c *Client) updateHealth(hostname string, hm v2.Health) error {
+	err := c.UpdateHealth(hostname, hm)
+	if err != nil {
+		metrics.HeartbeatUpdateErrorsTotal.WithLabelValues("health").Inc()
+	}
+	return err
 }
 
 func closeConnection(experiment string, err error) {
