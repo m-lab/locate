@@ -27,6 +27,9 @@ type heartbeatStatusTracker struct {
 	stop       chan struct{}
 	done       chan struct{}
 	lastUpdate time.Time
+	// skippedImports counts the consecutive imports skipped because the
+	// registry in Memorystore was drastically smaller. Protected by mu.
+	skippedImports int
 }
 
 // MemorystoreClient is a client for reading and writing data in Memorystore.
@@ -194,12 +197,36 @@ func (h *heartbeatStatusTracker) importMemorystore() {
 		return
 	}
 
-	metrics.ImportMemorystoreTotal.WithLabelValues("OK").Inc()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.instances = values
 	h.lastUpdate = time.Now()
+
+	if h.skipShrunkImport(len(values)) {
+		metrics.ImportMemorystoreTotal.WithLabelValues("skipped-shrink").Inc()
+		return
+	}
+
+	metrics.ImportMemorystoreTotal.WithLabelValues("OK").Inc()
+	h.instances = values
 	h.updateMetrics()
+}
+
+// skipShrunkImport reports whether an imported registry with size entries
+// should be discarded in favor of the one held locally. An import is skipped
+// when it has fewer than static.RegistryShrinkRatio times the local entries
+// (e.g., keys expired while writes to Memorystore were stalled), for at most
+// static.RegistryShrinkMaxSkips consecutive imports. After that the import is
+// accepted, so that a real loss of instances is still reflected.
+// The caller must hold h.mu.
+func (h *heartbeatStatusTracker) skipShrunkImport(size int) bool {
+	shrunk := float64(size) < static.RegistryShrinkRatio*float64(len(h.instances))
+	if shrunk && h.skippedImports < static.RegistryShrinkMaxSkips {
+		h.skippedImports++
+		return true
+	}
+
+	h.skippedImports = 0
+	return false
 }
 
 // updateMetrics updates a Prometheus Gauge with the number of healthy instances per
