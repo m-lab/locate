@@ -212,7 +212,7 @@ func TestImportMemorystore(t *testing.T) {
 	fdc := &heartbeattest.FakeMemorystoreClient
 	h := NewHeartbeatStatusTracker(fdc)
 	if h.Ready() {
-		t.Errorf("importMemorystore() Ready too soon; got %s, want over: %s", time.Since(h.lastUpdate), static.MemorystoreMaxStaleness)
+		t.Errorf("Ready() = true before first import, want false")
 	}
 	defer h.StopImport()
 
@@ -226,7 +226,7 @@ func TestImportMemorystore(t *testing.T) {
 	}
 
 	if !h.Ready() {
-		t.Errorf("importMemorystore() not Ready; got %s, want under: %s", time.Since(h.lastUpdate), static.MemorystoreMaxStaleness)
+		t.Errorf("Ready() = false after successful import, want true")
 	}
 }
 
@@ -262,23 +262,12 @@ func TestReady(t *testing.T) {
 		t.Errorf("Ready() = false after import failures following a success, want true")
 	}
 
-	// Still ready when several export periods have passed without an import.
-	h.lastUpdate = time.Now().Add(-6 * static.MemorystoreExportPeriod)
+	// Still ready when the last successful import is old.
+	h.mu.Lock()
+	h.lastUpdate = time.Now().Add(-10 * static.MemorystoreExportPeriod)
+	h.mu.Unlock()
 	if !h.Ready() {
 		t.Errorf("Ready() = false with last import %s ago, want true", time.Since(h.lastUpdate))
-	}
-
-	// Not ready once the last import is older than the staleness limit.
-	h.lastUpdate = time.Now().Add(-static.MemorystoreMaxStaleness - time.Second)
-	if h.Ready() {
-		t.Errorf("Ready() = true with last import %s ago, want false", time.Since(h.lastUpdate))
-	}
-
-	// Ready again after the next successful import.
-	h.MemorystoreClient = fakeDC
-	h.importMemorystore()
-	if !h.Ready() {
-		t.Errorf("Ready() = false after import recovered, want true")
 	}
 }
 

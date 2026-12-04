@@ -27,7 +27,6 @@ const (
 	MemorystoreExportPeriod    = 10 * time.Second
 	PrometheusCheckPeriod      = time.Minute
 	RedisKeyExpirySecs         = 30
-	MemorystoreMaxStaleness    = 5 * time.Minute
 	RegistrationLoadMin        = 3 * time.Hour
 	RegistrationLoadExpected   = 12 * time.Hour
 	RegistrationLoadMax        = 24 * time.Hour
