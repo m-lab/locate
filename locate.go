@@ -58,6 +58,7 @@ var (
 	}
 
 	rateLimitRedisAddr    string
+	rateLimitRedisTimeout time.Duration
 	rateLimitPrefix       string
 	rateLimitIPUAInterval time.Duration
 	rateLimitIPUAMax      int
@@ -101,6 +102,8 @@ func init() {
 		"Max number of events in the time window for IP-only rate limiting")
 	flag.StringVar(&rateLimitPrefix, "rate-limit-prefix", "locate:ratelimit", "Prefix for Redis keys for IP+UA rate limiting")
 	flag.StringVar(&rateLimitRedisAddr, "rate-limit-redis-address", "", "Primary endpoint for Redis instance for rate limiting")
+	flag.DurationVar(&rateLimitRedisTimeout, "rate-limit-redis-timeout", 250*time.Millisecond,
+		"Connect, read, and write timeout for the rate limiting Redis instance")
 	flag.Var(&earlyExitClients, "early-exit-clients", "Client names that should receive early_exit parameter (can be specified multiple times)")
 	flag.Var(&probabilityOverrides, "probability-override",
 		"Per-machine probability override as machine=probability, e.g. mlab1-lga01.mlab-oti.measurement-lab.org=0 (can be specified multiple times)")
@@ -178,7 +181,10 @@ func main() {
 	// Rate limiter Redis pool.
 	rateLimitPool := redis.Pool{
 		Dial: func() (redis.Conn, error) {
-			return redis.Dial("tcp", rateLimitRedisAddr)
+			return redis.Dial("tcp", rateLimitRedisAddr,
+				redis.DialConnectTimeout(rateLimitRedisTimeout),
+				redis.DialReadTimeout(rateLimitRedisTimeout),
+				redis.DialWriteTimeout(rateLimitRedisTimeout))
 		},
 	}
 	rateLimitConfig := limits.RateLimitConfig{
