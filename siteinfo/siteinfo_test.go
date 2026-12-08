@@ -286,10 +286,11 @@ func TestHosts(t *testing.T) {
 
 func TestGeo(t *testing.T) {
 	tests := []struct {
-		name          string
-		expectedHosts []string
-		instances     map[string]v2.HeartbeatMessage
-		wantErr       bool
+		name           string
+		expectedHosts  []string
+		expectedHealth map[string]float64
+		instances      map[string]v2.HeartbeatMessage
+		wantErr        bool
 	}{
 		{
 			name:      "success",
@@ -311,6 +312,23 @@ func TestGeo(t *testing.T) {
 				},
 			},
 			wantErr: false,
+		},
+		{
+			name: "success-missing-health",
+			instances: map[string]v2.HeartbeatMessage{
+				"ndt-mlab3-mia0t.mlab-sandbox.measurement-lab.org": {
+					Health: nil,
+					Registration: &v2.Registration{
+						Hostname: "ndt-mlab3-mia0t.mlab-sandbox.measurement-lab.org",
+					},
+				},
+			},
+			expectedHosts: []string{
+				"ndt-mlab3-mia0t.mlab-sandbox.measurement-lab.org",
+			},
+			expectedHealth: map[string]float64{
+				"ndt-mlab3-mia0t.mlab-sandbox.measurement-lab.org": 0,
+			},
 		},
 		{
 			name: "error",
@@ -338,7 +356,13 @@ func TestGeo(t *testing.T) {
 		}
 
 		for _, v := range result.Features {
-			resultFeatures = append(resultFeatures, v.Properties.MustString("hostname"))
+			hostname := v.Properties.MustString("hostname")
+			resultFeatures = append(resultFeatures, hostname)
+			if want, ok := test.expectedHealth[hostname]; ok {
+				if got := v.Properties.MustFloat64("health"); got != want {
+					t.Errorf("Geo() health for %s = %v, want %v", hostname, got, want)
+				}
+			}
 		}
 
 		sort.Strings(resultFeatures)

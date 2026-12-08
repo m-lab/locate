@@ -51,9 +51,17 @@ func Geo(msgs map[string]v2.HeartbeatMessage, v url.Values) (*geojson.FeatureCol
 			continue
 		}
 
+		// A host has no Health between its Registration and its first Health
+		// message. Report it with a health score of 0 instead of
+		// dereferencing a nil pointer.
+		var score float64
+		if h.Health != nil {
+			score = h.Health.Score
+		}
+
 		f = geojson.NewFeature(orb.Point{h.Registration.Longitude, h.Registration.Latitude})
 		f.Properties = map[string]interface{}{
-			"health":      h.Health.Score,
+			"health":      score,
 			"hostname":    h.Registration.Hostname,
 			"machine":     fmt.Sprintf("%s-%s", parts.Site, parts.Machine),
 			"org":         parts.Org,
